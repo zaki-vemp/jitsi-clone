@@ -1,6 +1,6 @@
 # Jitsi Clone - Video Conferencing Application
 
-A fully functional video conferencing application built with React, Vite, TailwindCSS, and lib-jitsi-meet, connecting to the public Jitsi testing infrastructure (alpha.jitsi.net).
+A fully functional video conferencing application built with React, Vite, TailwindCSS, and lib-jitsi-meet, connecting to the public Jitsi testing infrastructure (alpha.jitsi.net). https://jitsi.github.io/lib-jitsi-meet/
 
 ---
 
@@ -32,7 +32,8 @@ A fully functional video conferencing application built with React, Vite, Tailwi
 | **React Router DOM** | 7.x | Client-side routing |
 | **shadcn/ui** | - | UI component library (Button, Dialog, Input, Label) |
 | **lucide-react** | - | Icons |
-| **lib-jitsi-meet** | CDN | Jitsi WebRTC library (loaded via script tag) |
+| **lib-jitsi-meet** | CDN | Jitsi WebRTC library (loaded via script tag) | 
+
 
 ---
 

@@ -1,172 +1,264 @@
-import type { Participant, JitsiTrack } from '@/jitsi/types'
+/**
+ * VideoGrid  –  the main video layout component.
+ *
+ * Features:
+ *  • Tile mode: equal-size tiles for all participants (click to pin → spotlight)
+ *  • Spotlight mode: pinned > screen share > dominant speaker > first remote as large video
+ *  • Dominant speaker auto-spotlighting (only when no one is pinned)
+ *  • Click sidebar thumbnail to pin / unpin
+ *  • AudioLevelRing on avatars
+ *  • ConnectionQualityBadge on each tile
+ *  • RaiseHandIndicator overlay
+ *  • Self-view toggle respecting selfViewEnabled
+ */
+
+import { MicOff, Monitor, Pin, PinOff } from 'lucide-react'
+import type { Participant, TrackLike } from '@/jitsi/types'
 import { VideoPlayer } from './VideoPlayer'
+import { ConnectionQualityBadge } from './ConnectionQualityBadge'
+import { RaiseHandIndicator } from './RaiseHandIndicator'
 import type { ViewMode } from './ControlBar'
-import { MicOff } from 'lucide-react'
 
-type Props = {
-  localTracks: unknown[]
-  screenShareTrack?: JitsiTrack
-  remoteParticipants: Record<string, Participant>
-  viewMode: ViewMode
-  isVideoMuted: boolean
-  isAudioMuted: boolean
-}
+// ── Internal tile type ────────────────────────────────────────────────────────
 
-function pickTrack(tracks: unknown[], kind: 'audio' | 'video') {
-  return tracks.find((t) => (t as { getType?: () => string })?.getType?.() === kind)
-}
-
-type ParticipantTile = {
+type Tile = {
   id: string
   displayName: string
-  videoTrack?: unknown
-  audioTrack?: unknown
-  screenShareTrack?: unknown
+  videoTrack?: TrackLike
+  audioTrack?: TrackLike
+  screenShareTrack?: TrackLike
   isLocal: boolean
   isVideoMuted?: boolean
   isAudioMuted?: boolean
+  audioLevel: number
+  connectionQuality: number | null
+  raisedHand: boolean
+  isDominantSpeaker: boolean
+  isPinned: boolean
 }
 
-export function VideoGrid({ 
-  localTracks, 
+// ── Props ─────────────────────────────────────────────────────────────────────
+
+type Props = {
+  localTracks: TrackLike[]
+  screenShareTrack?: TrackLike
+  remoteParticipants: Record<string, Participant>
+  dominantSpeakerId: string | null
+  pinnedParticipantId: string | null
+  viewMode: ViewMode
+  isVideoMuted: boolean
+  isAudioMuted: boolean
+  selfViewEnabled: boolean
+  localDisplayName: string
+  onPinParticipant: (id: string | null) => void
+}
+
+// ── Helper ────────────────────────────────────────────────────────────────────
+
+function pickTrack(tracks: TrackLike[], kind: 'audio' | 'video') {
+  return tracks.find((t) => t.getType?.() === kind)
+}
+
+// ── Exported component ────────────────────────────────────────────────────────
+
+export function VideoGrid({
+  localTracks,
   screenShareTrack,
-  remoteParticipants, 
+  remoteParticipants,
+  dominantSpeakerId,
+  pinnedParticipantId,
   viewMode,
   isVideoMuted,
-  isAudioMuted 
+  isAudioMuted,
+  selfViewEnabled,
+  localDisplayName,
+  onPinParticipant,
 }: Props) {
   const localVideo = pickTrack(localTracks, 'video')
   const localAudio = pickTrack(localTracks, 'audio')
 
-  const remotes = Object.values(remoteParticipants)
+  const remotes = Object.values(remoteParticipants).filter((p) => !p.isHidden)
 
-  // Build participant list
-  const participants: ParticipantTile[] = [
-    {
-      id: 'local',
-      displayName: 'You',
-      videoTrack: localVideo,
-      audioTrack: localAudio,
-      screenShareTrack: screenShareTrack,
-      isLocal: true,
-      isVideoMuted,
-      isAudioMuted,
-    },
-    ...remotes.map((p) => ({
-      id: p.id,
-      displayName: p.displayName ?? `Participant ${p.id.slice(0, 6)}`,
-      videoTrack: p.tracks.video,
-      audioTrack: p.tracks.audio,
-      screenShareTrack: p.tracks.screenShare,
-      isLocal: false,
-      isVideoMuted: p.isVideoMuted,
-      isAudioMuted: p.isAudioMuted,
-    })),
+  const localTile: Tile = {
+    id: 'local',
+    displayName: localDisplayName || 'You',
+    videoTrack: localVideo,
+    audioTrack: localAudio,
+    screenShareTrack,
+    isLocal: true,
+    isVideoMuted,
+    isAudioMuted,
+    audioLevel: 0,
+    connectionQuality: null,
+    raisedHand: false,
+    isDominantSpeaker: false,
+    isPinned: pinnedParticipantId === 'local',
+  }
+
+  const remoteTiles: Tile[] = remotes.map((p) => ({
+    id: p.id,
+    displayName: p.displayName || `Participant ${p.id.slice(0, 6)}`,
+    videoTrack: p.tracks.video,
+    audioTrack: p.tracks.audio,
+    screenShareTrack: p.tracks.screenShare,
+    isLocal: false,
+    isVideoMuted: p.isVideoMuted,
+    isAudioMuted: p.isAudioMuted,
+    audioLevel: p.audioLevel,
+    connectionQuality: p.connectionQuality,
+    raisedHand: p.raisedHand,
+    isDominantSpeaker: p.id === dominantSpeakerId,
+    isPinned: pinnedParticipantId === p.id,
+  }))
+
+  // Tiles to render (respect selfView)
+  const allTiles: Tile[] = [
+    ...(selfViewEnabled ? [localTile] : []),
+    ...remoteTiles,
   ]
 
-  // Find any active screen share (prioritize remote, then local)
-  const activeScreenShare = participants.find((p) => !p.isLocal && p.screenShareTrack) 
-    ?? participants.find((p) => p.screenShareTrack)
+  // Find any active screen share to spotlight it
+  const screenShareTile =
+    allTiles.find((t) => !t.isLocal && t.screenShareTrack) ??
+    allTiles.find((t) => t.screenShareTrack)
+
+  // ── Spotlight priority: pinned > screen share > dominant speaker > first remote > local
+  const pinnedTile = allTiles.find((t) => t.isPinned)
+  const spotlightTile =
+    pinnedTile ??
+    screenShareTile ??
+    allTiles.find((t) => t.isDominantSpeaker) ??
+    allTiles.find((t) => !t.isLocal) ??
+    allTiles[0]
 
   if (viewMode === 'spotlight') {
     return (
-      <SpotlightView 
-        participants={participants} 
-        activeScreenShare={activeScreenShare}
+      <SpotlightView
+        tiles={allTiles}
+        spotlightTile={spotlightTile}
+        hasScreenShare={Boolean(screenShareTile) && !pinnedTile}
+        onPinParticipant={onPinParticipant}
       />
     )
   }
 
-  return <TileView participants={participants} />
+  return <TileView tiles={allTiles} onPinParticipant={onPinParticipant} />
 }
 
-function TileView({ participants }: { participants: ParticipantTile[] }) {
-  // Calculate grid columns based on participant count
-  const count = participants.length
-  const gridCols = count <= 1 ? 'grid-cols-1' : count <= 4 ? 'md:grid-cols-2' : 'md:grid-cols-2 xl:grid-cols-3'
+// ── Tile view ─────────────────────────────────────────────────────────────────
+
+function TileView({
+  tiles,
+  onPinParticipant,
+}: {
+  tiles: Tile[]
+  onPinParticipant: (id: string | null) => void
+}) {
+  const count = tiles.length
+  const gridCols =
+    count <= 1
+      ? 'grid-cols-1'
+      : count <= 2
+      ? 'grid-cols-1 sm:grid-cols-2'
+      : count <= 4
+      ? 'grid-cols-2'
+      : count <= 6
+      ? 'grid-cols-2 lg:grid-cols-3'
+      : 'grid-cols-2 lg:grid-cols-3 xl:grid-cols-4'
 
   return (
-    <div className={`grid h-full w-full grid-cols-1 ${gridCols} gap-3 p-3`}>
-      {participants.map((p) => (
-        <ParticipantCard key={p.id} participant={p} size="normal" />
+    <div className={`grid h-full w-full ${gridCols} gap-2 p-2`}>
+      {tiles.map((t) => (
+        <TileCard key={t.id} tile={t} onPin={onPinParticipant} />
       ))}
     </div>
   )
 }
 
-function SpotlightView({ 
-  participants, 
-  activeScreenShare 
-}: { 
-  participants: ParticipantTile[]
-  activeScreenShare?: ParticipantTile
-}) {
-  // Spotlight: show one main video large, others as small thumbnails on the side
-  // If screen share is active, show that as the main video
-  // Otherwise, show the first remote participant (or local if alone)
-  
-  // Prioritize: screen share > first remote participant > local
-  let mainParticipant: ParticipantTile | undefined
-  if (activeScreenShare) {
-    mainParticipant = activeScreenShare
-  } else {
-    // Find first remote participant, or fall back to local
-    mainParticipant = participants.find((p) => !p.isLocal) ?? participants[0]
-  }
-  
-  // In spotlight mode, show ALL participants in the sidebar (including the main one as a small tile)
-  // This ensures consistency - you always see everyone
-  const sidebarParticipants = participants
+// ── Spotlight view ────────────────────────────────────────────────────────────
 
+function SpotlightView({
+  tiles,
+  spotlightTile,
+  hasScreenShare,
+  onPinParticipant,
+}: {
+  tiles: Tile[]
+  spotlightTile?: Tile
+  hasScreenShare: boolean
+  onPinParticipant: (id: string | null) => void
+}) {
   return (
-    <div className="flex h-full w-full flex-col gap-3 p-3 md:flex-row">
-      {/* Main video area */}
-      <div className="flex-1 min-h-0 min-w-0">
-        {mainParticipant && (
-          <div className="relative h-full w-full overflow-hidden rounded-lg bg-slate-800">
-            {activeScreenShare ? (
+    <div className="flex h-full w-full flex-col gap-2 p-2 md:flex-row">
+      {/* Main area */}
+      <div className="relative min-h-0 flex-1 overflow-hidden rounded-xl bg-slate-900">
+        {spotlightTile && (
+          <>
+            {hasScreenShare && spotlightTile.screenShareTrack ? (
               <>
-                <VideoPlayer 
-                  track={mainParticipant.screenShareTrack} 
-                  className="h-full w-full object-contain" 
+                <VideoPlayer
+                  track={spotlightTile.screenShareTrack}
+                  className="h-full w-full object-contain"
                 />
-                <div className="absolute bottom-3 left-3 rounded bg-black/60 px-3 py-1.5 text-sm text-white">
-                  {mainParticipant.displayName}'s screen
+                <div className="absolute bottom-3 left-3 flex items-center gap-1.5 rounded-lg bg-black/70 px-3 py-1.5 text-sm text-white">
+                  <Monitor className="h-4 w-4" />
+                  {spotlightTile.displayName}&apos;s screen
                 </div>
               </>
             ) : (
               <>
-                <VideoPlayer 
-                  track={mainParticipant.videoTrack} 
-                  displayName={mainParticipant.displayName}
+                <VideoPlayer
+                  track={spotlightTile.videoTrack}
+                  displayName={spotlightTile.displayName}
                   showAvatar
-                  isVideoMuted={mainParticipant.isVideoMuted}
-                  muted={mainParticipant.isLocal}
-                  className="h-full w-full object-cover" 
+                  isVideoMuted={spotlightTile.isVideoMuted}
+                  muted={spotlightTile.isLocal}
+                  audioLevel={spotlightTile.audioLevel}
+                  className="h-full w-full object-cover"
                 />
-                <VideoPlayer 
-                  track={mainParticipant.audioTrack} 
-                  muted={mainParticipant.isLocal} 
-                  className="hidden" 
+                <VideoPlayer
+                  track={spotlightTile.audioTrack}
+                  muted={spotlightTile.isLocal}
+                  className="sr-only"
                 />
-                <NameBadge 
-                  name={mainParticipant.displayName} 
-                  isAudioMuted={mainParticipant.isAudioMuted}
-                />
+                <TileOverlay tile={spotlightTile} size="large" />
               </>
             )}
-          </div>
+
+            {/* Unpin button on the spotlight */}
+            {spotlightTile.isPinned && (
+              <button
+                type="button"
+                onClick={() => onPinParticipant(null)}
+                className="absolute top-3 right-3 flex items-center gap-1.5 rounded-lg bg-black/60 px-3 py-1.5 text-xs font-medium text-white backdrop-blur-sm transition-colors hover:bg-black/80"
+                title="Unpin participant"
+              >
+                <PinOff className="h-3.5 w-3.5" />
+                Unpin
+              </button>
+            )}
+          </>
         )}
       </div>
 
-      {/* Sidebar with thumbnails - shows ALL participants for consistency */}
-      <div className="flex h-32 w-full flex-shrink-0 gap-2 overflow-x-auto md:h-full md:w-52 md:flex-col md:overflow-y-auto md:overflow-x-hidden">
-        {sidebarParticipants.map((p) => (
-          <div 
-            key={p.id} 
-            className={`flex-shrink-0 ${p.id === mainParticipant?.id && !activeScreenShare ? 'ring-2 ring-blue-500' : ''}`}
+      {/* Sidebar thumbnails */}
+      <div className="flex shrink-0 gap-2 overflow-x-auto md:w-48 md:flex-col md:overflow-y-auto md:overflow-x-hidden">
+        {tiles.map((t) => (
+          <div
+            key={t.id}
+            className={`h-28 w-40 shrink-0 cursor-pointer md:h-auto md:w-full md:aspect-video ${
+              t.id === spotlightTile?.id
+                ? 'ring-2 ring-primary'
+                : t.isPinned
+                ? 'ring-2 ring-yellow-400'
+                : ''
+            }`}
+            onClick={() =>
+              onPinParticipant(t.isPinned ? null : t.id)
+            }
+            title={t.isPinned ? `Unpin ${t.displayName}` : `Pin ${t.displayName}`}
           >
-            <ParticipantCard participant={p} size="small" />
+            <TileCard tile={t} small />
           </div>
         ))}
       </div>
@@ -174,54 +266,120 @@ function SpotlightView({
   )
 }
 
-function ParticipantCard({ 
-  participant, 
-  size 
-}: { 
-  participant: ParticipantTile
-  size: 'normal' | 'small'
+// ── Tile card ─────────────────────────────────────────────────────────────────
+
+function TileCard({
+  tile,
+  small = false,
+  onPin,
+}: {
+  tile: Tile
+  small?: boolean
+  onPin?: (id: string | null) => void
 }) {
-  // For small tiles in sidebar: fixed width on mobile (horizontal scroll), full width on desktop (vertical scroll)
-  const sizeClasses = size === 'small' 
-    ? 'h-full w-40 md:h-28 md:w-full aspect-video' 
-    : 'h-full w-full'
+  return (
+    <div
+      className={`group relative h-full w-full overflow-hidden rounded-xl bg-slate-900 ${
+        tile.isPinned
+          ? 'ring-2 ring-yellow-400'
+          : tile.isDominantSpeaker
+          ? 'ring-2 ring-green-500/70'
+          : ''
+      }`}
+    >
+      <VideoPlayer
+        track={tile.videoTrack}
+        displayName={tile.displayName}
+        showAvatar
+        isVideoMuted={tile.isVideoMuted}
+        muted={tile.isLocal}
+        audioLevel={tile.audioLevel}
+        className="h-full w-full object-cover"
+      />
+      {/* Remote audio */}
+      {!tile.isLocal && (
+        <VideoPlayer
+          track={tile.audioTrack}
+          className="sr-only"
+        />
+      )}
+      <TileOverlay tile={tile} size={small ? 'small' : 'normal'} />
+
+      {/* Pin button (hover) — only shown when onPin is available and not in small sidebar mode */}
+      {onPin && !small && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation()
+            onPin(tile.isPinned ? null : tile.id)
+          }}
+          className="absolute top-2 left-1/2 -translate-x-1/2 flex items-center gap-1 rounded-lg bg-black/60 px-2.5 py-1 text-xs font-medium text-white opacity-0 backdrop-blur-sm transition-opacity group-hover:opacity-100 hover:bg-black/80"
+          title={tile.isPinned ? 'Unpin' : 'Pin to spotlight'}
+        >
+          {tile.isPinned ? (
+            <>
+              <PinOff className="h-3 w-3" /> Unpin
+            </>
+          ) : (
+            <>
+              <Pin className="h-3 w-3" /> Pin
+            </>
+          )}
+        </button>
+      )}
+    </div>
+  )
+}
+
+// ── Tile overlay (name badge + badges) ────────────────────────────────────────
+
+function TileOverlay({
+  tile,
+  size,
+}: {
+  tile: Tile
+  size: 'small' | 'normal' | 'large'
+}) {
+  const textSize = size === 'small' ? 'text-[10px]' : 'text-xs'
 
   return (
-    <div className={`relative overflow-hidden rounded-lg bg-slate-800 ${sizeClasses}`}>
-      <VideoPlayer 
-        track={participant.videoTrack} 
-        displayName={participant.displayName}
-        showAvatar
-        isVideoMuted={participant.isVideoMuted}
-        muted={participant.isLocal}
-        className="h-full w-full object-cover" 
-      />
-      <VideoPlayer 
-        track={participant.audioTrack} 
-        muted={participant.isLocal} 
-        className="hidden" 
-      />
-      
-      {/* Screen share indicator */}
-      {participant.screenShareTrack !== undefined && (
-        <div className="absolute top-2 right-2 rounded bg-blue-500/80 px-2 py-0.5 text-xs text-white">
-          Sharing
+    <>
+      {/* Bottom-left: name + mute indicator */}
+      <div className="absolute bottom-2 left-2 flex items-center gap-1.5">
+        <div
+          className={`flex items-center gap-1 rounded-md bg-black/60 px-1.5 py-0.5 text-white backdrop-blur-sm ${textSize}`}
+        >
+          {tile.isAudioMuted && (
+            <MicOff className="h-3 w-3 shrink-0 text-red-400" />
+          )}
+          <span className="max-w-[100px] truncate">{tile.displayName}</span>
+          {tile.isLocal && (
+            <span className="text-white/50">(you)</span>
+          )}
+        </div>
+
+        {/* Pin badge */}
+        {tile.isPinned && size !== 'small' && (
+          <div className="flex items-center gap-0.5 rounded-md bg-yellow-500/80 px-1.5 py-0.5 text-[10px] font-semibold text-black backdrop-blur-sm">
+            <Pin className="h-2.5 w-2.5" />
+          </div>
+        )}
+      </div>
+
+      {/* Top-right: connection quality */}
+      {tile.connectionQuality !== null && (
+        <div className="absolute right-2 top-2">
+          <ConnectionQualityBadge quality={tile.connectionQuality} />
         </div>
       )}
-      
-      <NameBadge 
-        name={participant.displayName} 
-        isAudioMuted={participant.isAudioMuted}
-      />
-    </div>
+
+      {/* Top-left: raised hand */}
+      {tile.raisedHand && (
+        <div className="absolute left-2 top-2">
+          <RaiseHandIndicator visible />
+        </div>
+      )}
+    </>
   )
 }
 
-function NameBadge({ name, isAudioMuted }: { name: string; isAudioMuted?: boolean }) {
-  return (
-    <div className="absolute bottom-2 left-2 flex items-center gap-1.5 rounded bg-black/60 px-2 py-1 text-xs text-white">
-      {isAudioMuted && <MicOff className="h-3 w-3 text-red-400" />}
-      <span>{name}</span>
-    </div>
-  )
-}

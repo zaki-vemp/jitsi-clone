@@ -1,8 +1,11 @@
 import { VideoOff, User } from 'lucide-react'
+import { AudioLevelRing } from './AudioLevelRing'
 
 type Props = {
   displayName?: string
   isVideoMuted?: boolean
+  /** Audio level 0–1 – drives a pulsing ring around the avatar */
+  audioLevel?: number
   className?: string
 }
 
@@ -17,7 +20,6 @@ function getInitials(name?: string): string {
 
 function getAvatarColor(name?: string): string {
   if (!name) return 'bg-slate-600'
-  // Simple hash to pick a color
   let hash = 0
   for (let i = 0; i < name.length; i++) {
     hash = name.charCodeAt(i) + ((hash << 5) - hash)
@@ -35,7 +37,12 @@ function getAvatarColor(name?: string): string {
   return colors[Math.abs(hash) % colors.length]
 }
 
-export function ParticipantAvatar({ displayName, isVideoMuted, className = '' }: Props) {
+export function ParticipantAvatar({
+  displayName,
+  isVideoMuted,
+  audioLevel = 0,
+  className = '',
+}: Props) {
   const initials = getInitials(displayName)
   const bgColor = getAvatarColor(displayName)
 
@@ -43,12 +50,14 @@ export function ParticipantAvatar({ displayName, isVideoMuted, className = '' }:
     <div
       className={`flex h-full w-full flex-col items-center justify-center gap-3 bg-slate-800 ${className}`}
     >
-      {/* Avatar circle */}
-      <div
-        className={`flex h-24 w-24 items-center justify-center rounded-full ${bgColor} text-3xl font-semibold text-white shadow-lg`}
-      >
-        {initials || <User className="h-12 w-12" />}
-      </div>
+      {/* Avatar circle with audio-level ring */}
+      <AudioLevelRing level={audioLevel} active={audioLevel > 0.05}>
+        <div
+          className={`flex h-24 w-24 items-center justify-center rounded-full ${bgColor} text-3xl font-semibold text-white shadow-lg`}
+        >
+          {initials || <User className="h-12 w-12" />}
+        </div>
+      </AudioLevelRing>
 
       {/* Name and muted indicator */}
       <div className="flex flex-col items-center gap-1">
@@ -65,3 +74,4 @@ export function ParticipantAvatar({ displayName, isVideoMuted, className = '' }:
     </div>
   )
 }
+

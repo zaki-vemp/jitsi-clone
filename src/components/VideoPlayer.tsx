@@ -1,69 +1,86 @@
+/**
+ * VideoPlayer  –  attaches a lib-jitsi-meet track to a <video> or <audio> element.
+ *
+ * The attach/detach pattern is critical: lib-jitsi-meet manages the MediaStream
+ * internally; you must call track.attach(el) and track.detach(el) rather than
+ * setting srcObject directly.
+ */
+
 import { useEffect, useRef } from 'react'
 import { ParticipantAvatar } from './ParticipantAvatar'
-
-type TrackLike = {
-  attach?: (el: HTMLElement) => void
-  detach?: (el: HTMLElement) => void
-  getType?: () => 'audio' | 'video'
-  isMuted?: () => boolean
-}
+import type { TrackLike } from '@/jitsi/types'
 
 type Props = {
-  track?: unknown
-  className?: string
+  track?: TrackLike
+  /** Pass true for the local audio track to avoid echo */
   muted?: boolean
+  className?: string
   displayName?: string
+  /** Fall back to avatar when no video is available */
   showAvatar?: boolean
   isVideoMuted?: boolean
+  /** Audio level 0–1; used only for visual ring on avatar */
+  audioLevel?: number
 }
 
-export function VideoPlayer({ 
-  track, 
-  className, 
-  muted, 
+export function VideoPlayer({
+  track,
+  muted,
+  className,
   displayName,
   showAvatar,
-  isVideoMuted 
+  isVideoMuted,
+  audioLevel = 0,
 }: Props) {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const audioRef = useRef<HTMLAudioElement | null>(null)
 
+  // Attach / detach the track whenever it changes
   useEffect(() => {
-    const t = track as TrackLike | undefined
-    if (!t?.attach) return
+    if (!track?.attach) return
 
-    const kind = t.getType?.() ?? 'video'
+    const kind = track.getType?.() ?? 'video'
     const el = kind === 'audio' ? audioRef.current : videoRef.current
     if (!el) return
 
-    t.attach(el)
+    track.attach(el as HTMLElement)
 
     return () => {
       try {
-        t.detach?.(el)
+        track.detach?.(el as HTMLElement)
       } catch {
-        // ignore
+        /* ignore – track may already be disposed */
       }
     }
   }, [track])
 
-  const t = track as TrackLike | undefined
-  const kind = t?.getType?.() ?? 'video'
-  const trackIsMuted = t?.isMuted?.() ?? false
+  const kind = track?.getType?.() ?? 'video'
+  const trackMuted = track?.isMuted?.() ?? false
 
-  // For audio tracks, just render hidden audio element
+  // ── Audio track ───────────────────────────────────────────────────────────
+
   if (kind === 'audio') {
-    return <audio ref={audioRef} className={className} autoPlay muted={Boolean(muted)} />
+    return (
+      <audio
+        ref={audioRef}
+        className={className}
+        autoPlay
+        muted={Boolean(muted)}
+      />
+    )
   }
 
-  // For video tracks, check if we should show avatar
-  const shouldShowAvatar = showAvatar && (isVideoMuted || trackIsMuted || !track)
+  // ── Video track ──────────────────────────────────────────────────────────
+
+  const shouldShowAvatar =
+    showAvatar && (isVideoMuted || trackMuted || !track)
 
   if (shouldShowAvatar) {
     return (
-      <ParticipantAvatar 
-        displayName={displayName} 
-        isVideoMuted={isVideoMuted || trackIsMuted}
+      <ParticipantAvatar
+        displayName={displayName}
+        isVideoMuted={isVideoMuted || trackMuted}
+        audioLevel={audioLevel}
         className={className}
       />
     )
@@ -79,3 +96,4 @@ export function VideoPlayer({
     />
   )
 }
+

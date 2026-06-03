@@ -1,401 +1,294 @@
+/**
+ * store.ts  –  Central Zustand store for the conference app.
+ *
+ * Covers every conference feature:
+ *   connection, conference lifecycle, audio/video tracks, screen share,
+ *   chat, lobby, dominant speaker, raise hand, reactions, audio levels,
+ *   connection quality, moderator actions, room lock, E2EE, recording,
+ *   device management (mid-call switching), notifications, and more.
+ *
+ * All event names are read from the runtime constants (events.*)  –
+ * never hard-coded strings.
+ */
+
 import { create } from 'zustand'
 import { devtools } from 'zustand/middleware'
-import type { ConnectionStatus, JitsiConference, JitsiConnection, JitsiTrack, Participant } from './types'
-import {
-  createConnection,
-  createLocalTracks,
-  initConference,
-  initJitsiOnce,
-  type ConnectionOptions,
-} from './jitsiClient'
+import type {
+  Participant,
+  AppNotification,
+  ConferenceLike,
+  TrackLike,
+} from './types'
+import type { JitsiState } from './store.types'
+import { defaultPreJoinConfig } from './store.types'
+export type { PreJoinConfig } from './store.types'
+import { createJitsiActions } from './store.actions'
+export {
+  selectLocalAudioTrack,
+  selectLocalVideoTrack,
+  selectMicDevices,
+  selectCameraDevices,
+  selectSpeakerDevices,
+  selectParticipantList,
+} from './store.selectors'
 
-const DEFAULT_ALPHA_OPTIONS: ConnectionOptions = {
-  // alpha.jitsi.net is a public testing deployment.
-  // Lib-jitsi-meet uses XMPP over WebSocket/BOSH; public deployments typically expose /xmpp-websocket.
-  serviceUrl: 'wss://alpha.jitsi.net/xmpp-websocket',
-  hosts: {
-    domain: 'alpha.jitsi.net',
-    muc: 'conference.alpha.jitsi.net',
-  },
-  clientNode: 'http://jitsi.org/jitsimeet',
+// ─── Unique ID helper ────────────────────────────────────────────────────────
+
+let _notifId = 0
+function nextNotifId() {
+  return `notif-${++_notifId}`
 }
 
-type JitsiMeetJSGlobal = {
-  events: {
-    connection: Record<string, string>
-    conference: Record<string, string>
-  }
+let _reactionId = 0
+function nextReactionId() {
+  return `reaction-${++_reactionId}`
 }
 
-function getJitsiMeetJSGlobal(): JitsiMeetJSGlobal {
-  const j = (window as unknown as { JitsiMeetJS?: unknown }).JitsiMeetJS
-  if (!j) throw new Error('JitsiMeetJS global not available')
-  return j as JitsiMeetJSGlobal
-}
+/** The room name is stashed here so retryWithPassword can reuse it. */
+let _lastRoomName = ''
 
-type ConnectionLike = {
-  addEventListener: (event: string, cb: (...args: unknown[]) => void) => void
-  connect: () => void
-  disconnect: () => void
-  initJitsiConference: (roomName: string, confOptions: unknown) => unknown
-}
+/** Interval handle for periodic remote-participant sync. */
+let _syncInterval: ReturnType<typeof setInterval> | null = null
 
-type ConferenceLike = {
-  on: (event: string, cb: (...args: unknown[]) => void) => void
-  join: () => void
-  leave?: () => void
-  addTrack?: (track: unknown) => void
-  getTracks?: () => unknown[]
-}
-
-type TrackLike = {
-  getType?: () => 'audio' | 'video'
-  isLocal?: () => boolean
-  getParticipantId?: () => string
-  isMuted?: () => boolean
-  mute?: () => void
-  unmute?: () => void
-  dispose?: () => void
-  getVideoType?: () => 'camera' | 'desktop'
-}
-
-type JitsiState = {
-  inited: boolean
-  connectionStatus: ConnectionStatus
-  error?: string
-
-  connection?: JitsiConnection
-  conference?: JitsiConference
-
-  localTracks: JitsiTrack[]
-  screenShareTrack?: JitsiTrack
-  remoteParticipants: Record<string, Participant>
-
-  isAudioMuted: boolean
-  isVideoMuted: boolean
-  isScreenSharing: boolean
-
-  actions: {
-    init: () => void
-    connect: (opts?: Partial<ConnectionOptions>) => void
-    disconnect: () => void
-
-    joinRoom: (roomName: string) => void
-    leaveRoom: () => void
-
-    ensureLocalTracks: () => Promise<void>
-    toggleAudio: () => void
-    toggleVideo: () => void
-    toggleScreenShare: () => Promise<void>
-  }
-}
+// ─── Store ───────────────────────────────────────────────────────────────────
 
 export const useJitsiStore = create<JitsiState>()(
-  devtools((set, get) => ({
-    inited: false,
-    connectionStatus: 'idle',
-    localTracks: [],
-    screenShareTrack: undefined,
-    remoteParticipants: {},
-    isAudioMuted: false,
-    isVideoMuted: false,
-    isScreenSharing: false,
+  devtools(
+    (set, get) => {
+      // ── Internal helpers ───────────────────────────────────────────────────
 
-    actions: {
-      init: () => {
-        if (get().inited) return
-        initJitsiOnce()
-        set({ inited: true })
-      },
-
-      connect: (opts) => {
-        const { actions } = get()
-        actions.init()
-
-        if (get().connectionStatus === 'connecting' || get().connectionStatus === 'connected') {
-          return
+      /** Push a notification and auto-dismiss after `duration` ms (default 5 s). */
+      function pushNotification(
+        n: Omit<AppNotification, 'id' | 'timestamp'>,
+        duration = 5000
+      ) {
+        const note: AppNotification = {
+          ...n,
+          id: nextNotifId(),
+          timestamp: Date.now(),
         }
-
-        set({ connectionStatus: 'connecting', error: undefined })
-
-        const options: ConnectionOptions = {
-          ...DEFAULT_ALPHA_OPTIONS,
-          ...opts,
-          hosts: {
-            ...DEFAULT_ALPHA_OPTIONS.hosts,
-            ...(opts?.hosts ?? {}),
-          },
+        set((s) => ({ notifications: [...s.notifications, note] }))
+        if (duration > 0) {
+          setTimeout(() => {
+            set((s) => ({
+              notifications: s.notifications.filter((x) => x.id !== note.id),
+            }))
+          }, duration)
         }
+      }
 
-  const connection = createConnection(null, options) as unknown as ConnectionLike
-
-  const JitsiMeetJS = getJitsiMeetJSGlobal()
-  const events = JitsiMeetJS.events.connection
-
-        const onEstablished = () => {
-          set({ connectionStatus: 'connected' })
-        }
-
-        const onFailed = (e: unknown) => {
-          set({ connectionStatus: 'error', error: 'Connection failed' })
-          console.error('Jitsi connection failed', e)
-        }
-
-        const onDisconnected = () => {
-          set({ connectionStatus: 'disconnected', connection: undefined, conference: undefined })
-        }
-
-        connection.addEventListener(events.CONNECTION_ESTABLISHED, onEstablished)
-        connection.addEventListener(events.CONNECTION_FAILED, onFailed)
-        connection.addEventListener(events.CONNECTION_DISCONNECTED, onDisconnected)
-
-        connection.connect()
-
-        set({ connection: connection as unknown as JitsiConnection })
-      },
-
-      disconnect: () => {
-        const connection = get().connection as unknown as ConnectionLike | undefined
-        connection?.disconnect()
-        set({
-          connectionStatus: 'disconnected',
-          connection: undefined,
-          conference: undefined,
-          remoteParticipants: {},
-        })
-      },
-
-      joinRoom: (roomName) => {
-        const connection = get().connection as unknown as ConnectionLike | undefined
-        if (!connection) {
-          set({ error: 'Not connected' })
-          return
-        }
-
-        const existing = get().conference as unknown as ConferenceLike | undefined
-        if (existing) {
-          return
-        }
-
-        const conference = initConference(connection, roomName, {
-          openBridgeChannel: true,
-        }) as unknown as ConferenceLike
-
-        const JitsiMeetJS = getJitsiMeetJSGlobal()
-        const confEv = JitsiMeetJS.events.conference
-
-        const onConferenceJoined = () => {
-          console.log('Conference joined')
-        }
-
-        const onUserJoined = (...args: unknown[]) => {
-          const id = String(args[0])
-          const user = args[1]
-          set((s) => ({
+      /** Update a single remote participant field without clobbering others. */
+      function updateParticipant(
+        id: string,
+        patch: Partial<Participant>
+      ) {
+        set((s) => {
+          const prev = s.remoteParticipants[id]
+          if (!prev) return s
+          return {
             remoteParticipants: {
               ...s.remoteParticipants,
-              [id]: {
-                id,
-                displayName: (user as { getDisplayName?: () => string | undefined })?.getDisplayName?.(),
-                tracks: {},
-              },
+              [id]: { ...prev, ...patch },
             },
-          }))
-        }
-
-        const onUserLeft = (...args: unknown[]) => {
-          const id = String(args[0])
-          set((s) => {
-            const next = { ...s.remoteParticipants }
-            delete next[id]
-            return { remoteParticipants: next }
-          })
-        }
-
-        const upsertRemoteTrack = (track: unknown) => {
-          const t = track as TrackLike
-          if (t.isLocal?.()) return
-
-          const participantId = t.getParticipantId?.()
-          if (!participantId) return
-
-          const trackType = t.getType?.() ?? 'video'
-          const videoType = t.getVideoType?.() // 'camera' | 'desktop' | undefined
-          
-          // Determine the track key
-          let kind: 'audio' | 'video' | 'screenShare' = trackType
-          if (trackType === 'video' && videoType === 'desktop') {
-            kind = 'screenShare'
           }
-          
-          set((s) => {
-            const prev = s.remoteParticipants[participantId] ?? { id: participantId, tracks: {} }
-            return {
-              remoteParticipants: {
-                ...s.remoteParticipants,
-                [participantId]: {
-                  ...prev,
-                  tracks: {
-                    ...prev.tracks,
-                    [kind]: track as unknown as JitsiTrack,
+        })
+      }
+
+      /**
+       * Actively read conference.getParticipants() and upsert each one
+       * (plus their tracks) into the store.  This is a fallback for
+       * MeetHour's library which may not emit USER_JOINED / TRACK_ADDED.
+       */
+      function syncRemoteParticipants(conference: ConferenceLike) {
+        try {
+          const joined = conference.isJoined?.()
+          const participants = conference.getParticipants?.()
+          console.log('[store] syncRemoteParticipants: isJoined =', joined, ', participants =', participants?.length ?? 0)
+          if (!participants?.length) return
+
+          for (const p of participants) {
+            const id = p.getId?.()
+            if (!id) continue
+
+            // Build a tracks map from the participant's current tracks
+            const pTracks = p.getTracks?.() ?? []
+            const tracksMap: Record<string, TrackLike> = {}
+            for (const t of pTracks) {
+              const trackType = t.getType?.() ?? 'video'
+              const videoType = t.getVideoType?.()
+              const kind: 'audio' | 'video' | 'screenShare' =
+                trackType === 'video' && videoType === 'desktop'
+                  ? 'screenShare'
+                  : trackType
+              tracksMap[kind] = t
+            }
+
+            set((s) => {
+              const prev = s.remoteParticipants[id]
+              if (prev) {
+                // Participant exists – merge in any new tracks we don't have yet
+                const mergedTracks = { ...prev.tracks }
+                let changed = false
+                for (const [k, track] of Object.entries(tracksMap)) {
+                  const key = k as 'audio' | 'video' | 'screenShare'
+                  if (!mergedTracks[key]) {
+                    mergedTracks[key] = track
+                    changed = true
+                  }
+                }
+                // Also update display name if it was "Guest" and we now have a real one
+                const newName = p.getDisplayName?.()
+                const nameChanged = newName && prev.displayName === 'Guest' && newName !== 'Guest'
+                if (!changed && !nameChanged) return s
+                return {
+                  remoteParticipants: {
+                    ...s.remoteParticipants,
+                    [id]: {
+                      ...prev,
+                      tracks: mergedTracks,
+                      ...(nameChanged ? { displayName: newName } : {}),
+                    },
                   },
-                },
-              },
-            }
-          })
-        }
-
-        const removeRemoteTrack = (track: unknown) => {
-          const t = track as TrackLike
-          if (t.isLocal?.()) return
-          const participantId = t.getParticipantId?.()
-          if (!participantId) return
-          
-          const trackType = t.getType?.() ?? 'video'
-          const videoType = t.getVideoType?.()
-          
-          let kind: 'audio' | 'video' | 'screenShare' = trackType
-          if (trackType === 'video' && videoType === 'desktop') {
-            kind = 'screenShare'
-          }
-
-          set((s) => {
-            const prev = s.remoteParticipants[participantId]
-            if (!prev) return s
-
-            const nextTracks = { ...prev.tracks }
-            delete nextTracks[kind]
-
-            return {
-              remoteParticipants: {
-                ...s.remoteParticipants,
-                [participantId]: {
-                  ...prev,
-                  tracks: nextTracks,
-                },
-              },
-            }
-          })
-        }
-
-        conference.on(confEv.CONFERENCE_JOINED, onConferenceJoined)
-        conference.on(confEv.USER_JOINED, onUserJoined)
-        conference.on(confEv.USER_LEFT, onUserLeft)
-        conference.on(confEv.TRACK_ADDED, upsertRemoteTrack)
-        conference.on(confEv.TRACK_REMOVED, removeRemoteTrack)
-
-        // Add already-existing tracks (can happen if listeners register after join).
-  const existingTracks = conference.getTracks?.() ?? []
-  existingTracks.forEach((t) => upsertRemoteTrack(t))
-
-        conference.join()
-
-  set({ conference: conference as unknown as JitsiConference })
-
-        // Ensure local tracks are created and added once joined.
-        void get().actions.ensureLocalTracks().then(() => {
-          const { localTracks } = get()
-          localTracks.forEach((t) => conference.addTrack?.(t as unknown))
-        })
-      },
-
-      leaveRoom: () => {
-        const conf = get().conference as unknown as ConferenceLike | undefined
-        const tracks = get().localTracks as unknown as TrackLike[]
-
-        tracks.forEach((t) => {
-          try {
-            t.dispose?.()
-          } catch {
-            // ignore
-          }
-        })
-
-        if (conf) {
-          conf.leave?.()
-        }
-
-        set({ conference: undefined, localTracks: [], remoteParticipants: {} })
-      },
-
-      ensureLocalTracks: async () => {
-        if (get().localTracks.length) return
-        const tracks = (await createLocalTracks({ devices: ['audio', 'video'] })) as unknown as JitsiTrack[]
-        set({ localTracks: tracks })
-      },
-
-      toggleAudio: () => {
-        const tracks = get().localTracks as unknown as TrackLike[]
-        for (const t of tracks) {
-          if (t.getType?.() === 'audio') {
-            const wasMuted = t.isMuted?.() ?? false
-            if (wasMuted) {
-              t.unmute?.()
-            } else {
-              t.mute?.()
-            }
-            set({ isAudioMuted: !wasMuted })
-          }
-        }
-      },
-
-      toggleVideo: () => {
-        const tracks = get().localTracks as unknown as TrackLike[]
-        for (const t of tracks) {
-          if (t.getType?.() === 'video') {
-            const wasMuted = t.isMuted?.() ?? false
-            if (wasMuted) {
-              t.unmute?.()
-            } else {
-              t.mute?.()
-            }
-            set({ isVideoMuted: !wasMuted })
-          }
-        }
-      },
-
-      toggleScreenShare: async () => {
-        const conference = get().conference as unknown as ConferenceLike | undefined
-        if (!conference) return
-
-        const existingScreenShare = get().screenShareTrack as TrackLike | undefined
-
-        if (existingScreenShare) {
-          // Stop screen sharing
-          try {
-            // Remove from conference
-            const confWithRemove = conference as unknown as { removeTrack?: (t: unknown) => void }
-            confWithRemove.removeTrack?.(existingScreenShare)
-            existingScreenShare.dispose?.()
-          } catch {
-            // ignore
-          }
-          set({ screenShareTrack: undefined, isScreenSharing: false })
-        } else {
-          // Start screen sharing
-          try {
-            const tracks = (await createLocalTracks({ devices: ['desktop'] })) as unknown as JitsiTrack[]
-            const screenTrack = tracks[0] as TrackLike
-            
-            if (screenTrack) {
-              conference.addTrack?.(screenTrack as unknown)
-              
-              // Listen for screen share stop from browser
-              const trackWithEvents = screenTrack as unknown as { 
-                addEventListener?: (ev: string, cb: () => void) => void 
+                }
               }
-              trackWithEvents.addEventListener?.('local_track_stopped', () => {
-                set({ screenShareTrack: undefined, isScreenSharing: false })
-              })
-              
-              set({ screenShareTrack: screenTrack as unknown as JitsiTrack, isScreenSharing: true })
-            }
-          } catch (e) {
-            console.error('Failed to start screen share', e)
-            set({ error: 'Failed to start screen sharing' })
+
+              // New participant
+              console.log('[store] syncRemoteParticipants: discovered participant', id, p.getDisplayName?.())
+              return {
+                remoteParticipants: {
+                  ...s.remoteParticipants,
+                  [id]: {
+                    id,
+                    displayName: p.getDisplayName?.() ?? 'Guest',
+                    role: p.getRole?.() ?? 'none',
+                    tracks: tracksMap,
+                    isAudioMuted: p.isAudioMuted?.() ?? false,
+                    isVideoMuted: p.isVideoMuted?.() ?? false,
+                    audioLevel: 0,
+                    connectionQuality: null,
+                    dominantSpeaker: false,
+                    raisedHand: false,
+                    isModerator: p.getRole?.() === 'moderator',
+                    isHidden: p.isHidden?.() ?? false,
+                    isSilent: p.isSilent?.() ?? false,
+                  } satisfies Participant,
+                },
+              }
+            })
           }
+        } catch (err) {
+          console.warn('[store] syncRemoteParticipants error:', err)
         }
-      },
+      }
+
+      /**
+       * Start a periodic interval that syncs remote participants from the
+       * conference object.  Needed because MeetHour's lib may not reliably
+       * emit USER_JOINED / TRACK_ADDED events.
+       */
+      function startParticipantSync(conference: ConferenceLike) {
+        stopParticipantSync()
+        // First sync immediately
+        syncRemoteParticipants(conference)
+        // Then every 3 seconds
+        _syncInterval = setInterval(() => syncRemoteParticipants(conference), 3000)
+      }
+
+      function stopParticipantSync() {
+        if (_syncInterval) {
+          clearInterval(_syncInterval)
+          _syncInterval = null
+        }
+      }
+
+      // ── Store definition ─────────────────────────────────────────────────
+
+      return {
+        // lifecycle
+        inited: false,
+        connectionStatus: 'idle',
+        error: undefined,
+
+        _connection: undefined,
+        _conference: undefined,
+
+        preJoinConfig: defaultPreJoinConfig,
+
+        localParticipantId: undefined,
+        localRole: 'none',
+        isModerator: false,
+
+        localTracks: [],
+        screenShareTrack: undefined,
+        isAudioMuted: false,
+        isVideoMuted: false,
+        isScreenSharing: false,
+
+        remoteParticipants: {},
+        dominantSpeakerId: null,
+        pinnedParticipantId: null,
+
+        messages: [],
+        unreadCount: 0,
+        isChatOpen: false,
+
+        isParticipantListOpen: false,
+        isSettingsOpen: false,
+
+        lobbyUsers: [],
+        isMembersOnly: false,
+
+        conferenceSubject: '',
+        isLocked: false,
+        isP2PActive: false,
+        isConnectionInterrupted: false,
+
+        availableDevices: [],
+        selfViewEnabled: true,
+
+        authFailure: false,
+        authFailureMessage: undefined,
+
+        isE2EEEnabled: false,
+
+        talkingWhileMuted: false,
+        noisyMic: false,
+        notifications: [],
+
+        recordingStatus: 'off',
+        recordingSessionId: null,
+
+        floatingReactions: [],
+        actions: createJitsiActions({
+          set,
+          get,
+          pushNotification,
+          updateParticipant,
+          syncRemoteParticipants: (conference) => {
+            if (conference) {
+              syncRemoteParticipants(conference)
+            }
+          },
+          startParticipantSync: (conference) => {
+            if (conference) {
+              startParticipantSync(conference)
+            }
+          },
+          stopParticipantSync,
+          nextReactionId,
+          getLastRoomName: () => _lastRoomName,
+          setLastRoomName: (roomName) => {
+            _lastRoomName = roomName
+          },
+        }),
+      }
     },
-  }))
+    { name: 'JitsiStore' }
+  )
 )
+
+// ─── Expose store globally for console debugging ────────────────────────────
+// Access in browser console: __store.getState(), __store.getState().actions.leaveRoom(), etc.
+if (typeof window !== 'undefined') {
+  ;(window as unknown as Record<string, unknown>).__store = useJitsiStore
+}
